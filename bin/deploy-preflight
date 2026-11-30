@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Refuse a deploy of anything but a clean checkout of the remote's default
+# branch. Vendored into every repo at bin/deploy-preflight by scaffold-sync,
+# and the first step of every `make deploy` (STANDARDS.md section 12).
+#
+#   bin/deploy-preflight [-C DIR] [-r REMOTE]
+#
+# DIR defaults to the current directory and REMOTE to origin. Exit 0 when the
+# deploy may go ahead, 1 when it may not, 2 on a usage error.
+#
+# Why the default branch and not the current branch's upstream: the Mac's
+# pre-push change gate judges only pushes of the default branch. Every other
+# branch reaches the remote unchecked, including the devbox/<box> branches
+# that boxes push themselves, so "HEAD is pushed somewhere" would let a
+# deploy ship code that no review saw.
+#
+# Why a clean tree: uncommitted changes, and untracked files a build context
+# can pick up, are as invisible to the gate as an unpushed commit.
+#
+# Why a fetch: the checkout's own refs/remotes/<remote>/<branch> is whatever
+# was last fetched, and anything running as the operator can move it. The
+# remote's HEAD, fetched now, is what the gate let through. A fetch that
+# fails refuses the deploy rather than falling back to the local ref.
+#
+# There is no override. A fix that has to ship now is pushed first, like
+# anything else.
+
+set -euo pipefail
+
+usage() {
+  echo "usage: deploy-preflight [-C DIR] [-r REMOTE]" >&2
+  exit 2
+}
+
+dir="."
+remote="origin"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -C) [ "$#" -ge 2 ] || usage; dir="$2"; shift 2 ;;
+    -r) [ "$#" -ge 2 ] || usage; remote="$2"; shift 2 ;;
+    -h|--help) echo "usage: deploy-preflight [-C DIR] [-r REMOTE]"; exit 0 ;;
+    *) usage ;;
+  esac
+done
+
+refuse() {
+  echo "deploy-preflight: deploy refused: $*" >&2
+  exit 1
+}
+
+# A background deploy must never stop at a credential prompt.
+export GIT_TERMINAL_PROMPT=0
+
+git -C "${dir}" rev-parse --is-inside-work-tree >/dev/null 2>&1 ||
+  refuse "${dir} is not a git checkout."
+
+dirty="$(git -C "${dir}" status --porcelain --untracked-files=all)"
+if [ -n "${dirty}" ]; then
+  echo "deploy-preflight: deploy refused: the checkout has uncommitted or untracked changes, which the change gate has not seen. Commit and push them, or remove them:" >&2
+  printf '%s\n' "${dirty}" | head -n 20 | sed 's/^/  /' >&2
+  n="$(printf '%s\n' "${dirty}" | wc -l | tr -d ' ')"
+  [ "${n}" -le 20 ] || echo "  ... and $((n - 20)) more" >&2
+  exit 1
+fi
+
+head="$(git -C "${dir}" rev-parse --verify HEAD^{commit} 2>/dev/null)" ||
+  refuse "the checkout has no commit to deploy."
+
+# Fetching the remote's HEAD names its default branch without a second call
+# to ask which branch that is.
+if ! err="$(git -C "${dir}" fetch --quiet --no-tags "${remote}" HEAD 2>&1)"; then
+  refuse "could not fetch ${remote}'s default branch, so it cannot tell whether $(git -C "${dir}" rev-parse --short HEAD) is on it: ${err}"
+fi
+tip="$(git -C "${dir}" rev-parse --verify FETCH_HEAD^{commit} 2>/dev/null)" ||
+  refuse "fetching ${remote}'s default branch gave no commit."
+
+if ! git -C "${dir}" merge-base --is-ancestor "${head}" "${tip}"; then
+  refuse "$(git -C "${dir}" rev-parse --short "${head}") is not on ${remote}'s default branch, so the change gate has not seen it. Merge it into the default branch, push, and deploy again."
+fi
+
+echo "deploy-preflight: $(git -C "${dir}" rev-parse --short "${head}") is on ${remote}'s default branch and the checkout is clean."
