@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Refuse a deploy of anything but a clean checkout of the remote's default
-# branch. Vendored into every repo at bin/deploy-preflight by scaffold-sync,
+# branch whose tests pass. Vendored into every repo at bin/deploy-preflight by scaffold-sync,
 # and the first step of every `make deploy` (STANDARDS.md section 12).
 #
 #   bin/deploy-preflight [-C DIR] [-r REMOTE]
@@ -21,6 +21,18 @@
 # was last fetched, and anything running as the operator can move it. The
 # remote's HEAD, fetched now, is what the gate let through. A fetch that
 # fails refuses the deploy rather than falling back to the local ref.
+#
+# Why the tests run here: a deploy is the one command that runs a repo's
+# `make check` as a side effect (STANDARDS.md section 12). A push, a commit
+# and a sync do not. The check runs through `devbox check`, which runs the
+# repo's `make install` and `make check` on the commit being deployed in a
+# throwaway VM that holds no credentials, and skips a commit that has already
+# passed with the same commands and image. A repo that only builds on macOS
+# is listed in devbox's [check] on_host, and `devbox check` exits 3 for it;
+# its `make check` then runs here, on the Mac. A Mac with no devbox install
+# refuses the deploy, because running a repo's install on the Mac beside the
+# operator's credentials is what the VM exists to avoid. DEVBOX names another
+# devbox binary.
 #
 # There is no override. A fix that has to ship now is pushed first, like
 # anything else.
@@ -78,4 +90,22 @@ if ! git -C "${dir}" merge-base --is-ancestor "${head}" "${tip}"; then
   refuse "$(git -C "${dir}" rev-parse --short "${head}") is not on ${remote}'s default branch, so the change gate has not seen it. Merge it into the default branch, push, and deploy again."
 fi
 
-echo "deploy-preflight: $(git -C "${dir}" rev-parse --short "${head}") is on ${remote}'s default branch and the checkout is clean."
+short="$(git -C "${dir}" rev-parse --short "${head}")"
+echo "deploy-preflight: ${short} is on ${remote}'s default branch and the checkout is clean."
+
+devbox="${DEVBOX:-${HOME}/.local/share/devboxes/bin/devbox}"
+[ -x "${devbox}" ] ||
+  refuse "there is no devbox at ${devbox} to run make check on ${short} in a VM. Install devboxes, or set DEVBOX to its binary."
+
+rc=0
+"${devbox}" check -C "${dir}" "${head}" || rc=$?
+case "${rc}" in
+  0) ;;
+  3)
+    echo "deploy-preflight: running make check for ${short} on this Mac."
+    make -C "${dir}" check || refuse "make check failed for ${short}."
+    ;;
+  *) refuse "make check did not pass for ${short}; its output is above." ;;
+esac
+
+echo "deploy-preflight: ${short} passed make check."
