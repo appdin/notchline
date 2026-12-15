@@ -29,7 +29,7 @@ jobs:
   audit:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       # A runner starts with about 14 GB free, and scanning a large image
       # needs several times the image's size: the build itself, then
@@ -74,6 +74,9 @@ jobs:
       - name: Scan
         env:
           SUMMARY: ${{ runner.temp }}/audit-summary.json
+          # A Fly.io token that can read the registry, for an audit target that
+          # scans deployed images. Empty in a repository without the secret.
+          AUDIT_FLY_TOKEN: ${{ secrets.AUDIT_FLY_TOKEN }}
         run: |
           set -euo pipefail
           make audit FORMAT=markdown SUMMARY="${SUMMARY}" | tee -a "${GITHUB_STEP_SUMMARY}"

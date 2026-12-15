@@ -90,6 +90,13 @@ def die(message):
     sys.exit(2)
 
 
+class OsvFailed(Exception):
+    """osv-scanner could not run a scan or its output could not be read. The
+    repository scan treats this as fatal; an image scan records the image as
+    not scanned and the report carries on, so an image that cannot be loaded
+    does not throw away the findings of the images scanned with it."""
+
+
 # osv-scanner's exit codes that are not failures: 0 clean, 1 found
 # something, 128 nothing to scan. 128 matters more than it looks -- a repo
 # with no manifest osv-scanner recognises would otherwise fail the weekly run
@@ -107,12 +114,12 @@ def osv(args):
     )
     if not proc.stdout.strip():
         if proc.returncode not in OSV_OK:
-            die(f"osv-scanner {' '.join(args)} failed:\n{proc.stderr.strip()}")
+            raise OsvFailed(f"osv-scanner {' '.join(args)} failed:\n{proc.stderr.strip()}")
         return {"results": []}
     try:
         return json.loads(proc.stdout)
     except json.JSONDecodeError:
-        die(f"osv-scanner {' '.join(args)} produced unparseable output:\n{proc.stderr.strip()}")
+        raise OsvFailed(f"osv-scanner {' '.join(args)} produced unparseable output:\n{proc.stderr.strip()}")
 
 
 def severity_of(group, vulns_by_id):
@@ -337,7 +344,7 @@ def current_commit(root):
     return proc.stdout.strip() or None
 
 
-def write_summary(path, repo, commit, images):
+def write_summary(path, repo, commit, images, unscanned):
     """Write the summary next to its final name and rename it into place, so
     a scan that dies halfway leaves no file rather than half of one. An
     uploader that finds no file then uploads nothing, and the gap shows as a
@@ -347,6 +354,10 @@ def write_summary(path, repo, commit, images):
         "commit": commit,
         "scanned_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "images": images,
+        # Images that could not be scanned, by name, with osv-scanner's last
+        # line of error. An image named in this map is absent from images,
+        # and a later report must not read its absence as "no findings".
+        "unscanned": unscanned,
     }
     tmp = f"{path}.tmp"
     with open(tmp, "w") as fh:
@@ -405,7 +416,8 @@ def main():
         metavar="[NAME=]REF",
         help="also scan a container image by tag or digest; repeatable. "
         "NAME labels it in the report and the summary, and defaults to REF. "
-        "Image findings are reported but never affect the exit code.",
+        "Image findings are reported but never affect the exit code; an image that "
+        "cannot be scanned is reported as such and makes the exit code 2.",
     )
     ap.add_argument(
         "--summary",
@@ -466,7 +478,10 @@ def main():
     scan = ["scan", "source", "-r", root, "--all-packages"]
     if os.path.isfile(config):
         scan += ["--config", config]
-    report = osv(scan)
+    try:
+        report = osv(scan)
+    except OsvFailed as e:
+        die(str(e))
     rows = collect(report, root, args.exclude)
     manifests = len(scanned_manifests(report, root, args.exclude))
     shipped = [r for r in rows if not r["build_only"]]
@@ -504,6 +519,7 @@ def main():
         lines.append("")
 
     images = {}
+    unscanned = {}
     for spec in args.image:
         name, ref = parse_image(spec)
         if name in images:
@@ -511,10 +527,21 @@ def main():
         img_scan = ["scan", "image", ref]
         if os.path.isfile(config):
             img_scan += ["--config", config]
-        img = collect(osv(img_scan), root, [])
+        label = f"Image {name}" if name == ref else f"Image {name} ({ref})"
+        try:
+            img = collect(osv(img_scan), root, [])
+        except OsvFailed as e:
+            # osv-scanner's stderr ends with the reason; the lines before it
+            # narrate the pull and the save.
+            reason = (str(e).strip().splitlines() or ["no reason given"])[-1]
+            unscanned[name] = reason
+            lines.append(head(label))
+            lines.append(f"  Could not be scanned: {reason}" if not md else f"Could not be scanned: {reason}")
+            lines.append("")
+            continue
         images[name] = image_findings(img)
         fixable = [r for r in img if r["fixable"]]
-        lines.append(head(f"Image {name}" if name == ref else f"Image {name} ({ref})"))
+        lines.append(head(label))
         lines.append(
             f"  {len(img)} findings, {len(fixable)} with a fix published upstream. "
             if not md
@@ -530,7 +557,16 @@ def main():
     print("\n".join(lines))
 
     if args.summary:
-        write_summary(args.summary, title, current_commit(root), images)
+        write_summary(args.summary, title, current_commit(root), images, unscanned)
+
+    # An image that could not be scanned fails the run, after the report and
+    # the summary are written, because a run that looks clean while an image
+    # went unread is the report lying by omission.
+    if unscanned:
+        print(
+            f"{len(unscanned)} image(s) could not be scanned: {', '.join(sorted(unscanned))}.",
+            file=sys.stderr,
+        )
 
     if tripping:
         rated = [r["severity"] for r in tripping if r["severity"] is not None]
@@ -547,8 +583,8 @@ def main():
             f"patch by hand, or record a dated exception in osv-scanner.toml.",
             file=sys.stderr,
         )
-        return 1
-    return 0
+        return 2 if unscanned else 1
+    return 2 if unscanned else 0
 
 
 if __name__ == "__main__":
